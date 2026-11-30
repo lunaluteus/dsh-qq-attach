@@ -701,39 +701,53 @@ export async function apply(ctx, config = {}) {
     const att = bySession.get(agentId)
     if (!att || !att.autoReply || !att.streaming) return
     if (!att.target.startsWith('c2c:')) return
-    const last = lastMsg.get(att.target)
-    if (!last || Date.now() - last.at > C2C_TTL || last.count >= 4) return
     if (!bot) return
     if (frame.type === 'start') {
       cancelStream(att.target)
-      streams.set(att.target, { text: '', session: undefined, attemptId: frame.attemptId })
+      streams.set(att.target, { text: '', session: undefined, attemptId: frame.attemptId, skipped: false })
       return
     }
     if (frame.type !== 'chunk' || frame.chunk?.type !== 'text-delta' || !frame.chunk.text) return
     let state = streams.get(att.target)
-    if (!state) { state = { text: '', attemptId: frame.attemptId }; streams.set(att.target, state) }
-    state.text += frame.chunk.text
+    if (state && state.attemptId !== frame.attemptId) return
+    if (!state) {
+      state = { text: '', session: undefined, attemptId: frame.attemptId, skipped: false }
+      streams.set(att.target, state)
+    }
+    if (state.skipped) return
     if (!state.session) {
+      const last = lastMsg.get(att.target)
+      if (!last || Date.now() - last.at > C2C_TTL || last.count >= 4) {
+        state.skipped = true
+        return
+      }
       try {
         const parts = parseTarget(att.target)
         state.session = bot.openStream({ target: { ...parts, msgId: last.msgId } })
+        last.count += 1
         logLine(att.sessionId, 'out', 'stream', 'started')
       } catch (error) {
         logLine(att.sessionId, 'out', 'stream', `open failed: ${error instanceof Error ? error.message : error}`)
-        streams.delete(att.target)
+        state.skipped = true
         return
       }
     }
-    void state.session.update(state.text).catch(() => cancelStream(att.target))
+    state.text += frame.chunk.text
+    void state.session.update(state.text).catch(() => {
+      if (streams.get(att.target) !== state) return
+      cancelStream(att.target, state)
+      streams.set(att.target, { text: '', session: undefined, attemptId: state.attemptId, skipped: true })
+    })
   }
 
-  function cancelStream(target) {
+  function cancelStream(target, expected = undefined) {
     const state = streams.get(target)
-    if (!state) return
+    if (!state || (expected && state !== expected)) return
     streams.delete(target)
+    if (!state.session) return
     const owner = [...bySession.entries()].find(([, att]) => att.target === target)
     if (owner) logLine(owner[0], 'out', 'stream', 'cancelled')
-    try { state.session?.cancel?.() } catch {}
+    try { state.session.cancel?.() } catch {}
   }
 
   function cancelAllStreams() {
